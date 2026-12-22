@@ -40,7 +40,7 @@
     "LICENSE"
   ],
   "license": "MIT",
-  "homepage": "https://realuptime.io/error-tracking",
+  "homepage": "https://realuptime.io/errors",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/RealUptimeHQ/realuptime-errors-js.git"
