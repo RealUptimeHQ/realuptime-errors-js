@@ -79,13 +79,6 @@ const AWS_KEY_RE = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const CARD_RE = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g;
 const HEX_RE = /\b[0-9a-fA-F]{32,}\b/g;
 const BASE64_RE = /(?<![A-Za-z0-9+_=-])[A-Za-z0-9+_-]{40,}={0,2}/g;
-// name=value pairs in free text, paths and query strings (REA-1260): the
-// value is scrubbed when the name hits the key-name denylist. No spaces
-// around "=", so "token = x" in prose is not a pair. Linear time: the name
-// is bounded and the value class excludes every delimiter, and "[scrubbed]"
-// is itself a valid value, so scrubbing twice changes nothing.
-const KEY_VALUE_RE = /([A-Za-z0-9_.[\]-]{1,64})=([^&#;,"'<>\s]+)/g;
-
 /** Key-name denylist (REA-474): normalized (lowercased, separator-joined)
  * segments that mark a field as sensitive by name alone, regardless of what
  * its value looks like. Kept as single normalized words/compounds so a
@@ -129,7 +122,10 @@ function keySegments(key: string): string[] {
  * "apiKey" and "db_password" alike, without matching "tokenizer" or
  * "authentic". */
 export function isKeyDenylisted(key: string): boolean {
-  const segments = keySegments(key);
+  return segmentsDenylisted(keySegments(key));
+}
+
+function segmentsDenylisted(segments: string[]): boolean {
   for (let i = 0; i < segments.length; i++) {
     let joined = "";
     for (let j = i; j < segments.length; j++) {
@@ -138,6 +134,263 @@ export function isKeyDenylisted(key: string): boolean {
     }
   }
   return false;
+}
+
+// The named-value rule: the value after a credential name is replaced, however
+// the pair is written. A scan by hand: a name and its separator are matched
+// with bounded lengths, a value is read forward once, so it is linear in the
+// input. Quoted values always go. An unquoted value after a colon stays when it
+// is one of PROSE_WORDS ("token: expired"), and after a name that is also an
+// everyday word (WEAK_NAMES) unless it looks like a credential. Every SDK and
+// the server run the same steps in the same order; the shared vectors pin them.
+const words = (list: string) => new Set(list.split(" "));
+const WEAK_NAMES = words("auth session sig signature sid");
+const ERROR_TAILS = words("error errors exception");
+const MESSAGE_TAILS = words(
+  "error errors exception exceptions warning failure failures failed expired invalid " +
+    "missing required rejected denied revoked mismatch malformed unauthorized unsupported unknown disabled found",
+);
+const PROSE_WORDS = words(
+  "null none nil undefined true false nan string number boolean bool str int bytes any object " +
+    "expired invalid missing required empty blank malformed revoked rejected denied failed incorrect wrong " +
+    "mismatch unexpected unauthorized unsupported unknown disabled optional not no is are was has have must " +
+    "should cannot can could may the a an",
+);
+const SCHEMES = words("bearer basic negotiate ntlm token apikey jwt dpop");
+const PARAM_SCHEMES = words("digest hawk oauth signature aws4-hmac-sha256");
+const PAIR_HEAD_RE =
+  /([A-Za-z0-9_.[\]-]{1,64})(?![A-Za-z0-9_.[\]-])(\\{0,7}["'`])?([ \t]{0,32})(=>|:=|={1,3}|:)([ \t]{0,32})/g;
+const QUOTE_OPEN_RE = /(?:[bBuUrRfFnN]|[bB][rR]|[rR][bB]|(\\{1,7}))?["'`]/y;
+const SCHEME_RE = /([A-Za-z0-9-]{1,20})[ \t]{1,32}/y;
+const PORT_RE = /^[0-9]{1,5}(?:[^A-Za-z0-9]|$)/;
+const BARE_STOPS = "&#;,\"'<>";
+const isIn = (set: string, c: string | undefined) => c !== undefined && set.includes(c);
+const isWord = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+
+function matchAt(re: RegExp, s: string, i: number): RegExpExecArray | null {
+  re.lastIndex = i;
+  return re.exec(s);
+}
+
+function credentialIn(segments: string[]): { weak: boolean; last: boolean } {
+  let weak = true;
+  let last = false;
+  for (let i = 0; i < segments.length; i++) {
+    let joined = "";
+    for (let j = i; j < segments.length; j++) {
+      joined += segments[j];
+      if (!KEY_DENYLIST.has(joined)) continue;
+      weak = weak && WEAK_NAMES.has(joined);
+      last = last || j === segments.length - 1;
+    }
+  }
+  return { weak, last };
+}
+
+function quotedEnd(
+  s: string,
+  from: number,
+  size: number,
+  slashes: number,
+  q: string,
+): [number, number] {
+  let run = 0;
+  for (let i = from; i < size; i++) {
+    if (s[i] === "\\") {
+      run++;
+      continue;
+    }
+    if (s[i] === q) {
+      const next = i + 1 < size ? s[i + 1] : undefined;
+      if (run < slashes) return [i - run, i - run];
+      if (run % (2 * slashes + 2) === slashes && !isWord(next)) {
+        if (slashes !== 0 || next !== q) return [i - slashes, i + 1];
+        i++;
+      }
+    }
+    run = 0;
+  }
+  return [size, size];
+}
+
+/** The opening quote at i: where its content starts, and its backslashes. */
+function quoteAt(s: string, i: number): [number, number] | null {
+  const m = matchAt(QUOTE_OPEN_RE, s, i);
+  return m && [i + m[0].length, m[1]?.length ?? 0];
+}
+
+function groupEnd(s: string, from: number): number {
+  let depth = 0;
+  let run = 0;
+  let i = from;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "\\") {
+      run++;
+      i++;
+      continue;
+    }
+    if (isIn("([{", c)) depth++;
+    else if (isIn(")]}", c)) {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (isIn("\"'`", c)) {
+      i = quotedEnd(s, i + 1, s.length, run, c)[1];
+      run = 0;
+      continue;
+    }
+    run = 0;
+    i++;
+  }
+  return s.length;
+}
+
+function bareEnd(s: string, from: number, trim: boolean): number {
+  let core = from;
+  let i = from;
+  while (i < s.length) {
+    const c = s[i];
+    if (isIn(BARE_STOPS, c) || /\s/.test(c)) return core;
+    if (isIn("([{", c)) i = groupEnd(s, i);
+    else {
+      i++;
+      if (trim && isIn(")]}\\", c)) continue;
+    }
+    core = i;
+  }
+  return core;
+}
+
+function proseAt(s: string, i: number): boolean {
+  let end = i;
+  while (end - i < 16 && isWord(s[end])) end++;
+  if (!PROSE_WORDS.has(s.slice(i, end).toLowerCase())) return false;
+  for (let n = 0; n < 8 && isIn(".!?:)]}", s[end]); n++) end++;
+  return end === s.length || s[end] <= " " || s[end] === "\\" || isIn(BARE_STOPS, s[end]);
+}
+
+function weakAt(s: string, i: number): boolean {
+  if (s.startsWith(SCRUBBED, i)) return true;
+  let end = i;
+  while (end < s.length && end - i < 64 && s[end] > " " && s[end] < "\x80") {
+    if (isIn(BARE_STOPS, s[end])) break;
+    end++;
+  }
+  const value = s.slice(i, end);
+  return value.length >= 6 && /[0-9+=]/.test(value) && !PORT_RE.test(value);
+}
+
+interface PairHead {
+  start: number;
+  value: number;
+  quoted: boolean;
+  colon: boolean;
+}
+
+function lineEnd(s: string, h: PairHead): number {
+  let size = h.value;
+  while (size < s.length && s[size] !== "\r" && s[size] !== "\n") size++;
+  const before = h.start - 1;
+  if (!h.quoted && isIn("\"'`", s[before])) {
+    let slashes = 0;
+    while (slashes < 7 && s[before - slashes - 1] === "\\") slashes++;
+    return quotedEnd(s, h.value, size, slashes, s[before])[0];
+  }
+  let run = 0;
+  let i = h.value;
+  while (i < size) {
+    const c = s[i];
+    if (c === "\\") {
+      run++;
+      i++;
+      continue;
+    }
+    if (isIn("\"'`", c)) {
+      const at = i - run;
+      if (at > h.value && (!isIn(" \t,(=", s[at - 1]) || s.slice(at - 2, at) === "==")) return at;
+      i = quotedEnd(s, i + 1, size, run, c)[1];
+      run = 0;
+      continue;
+    }
+    run = 0;
+    i++;
+  }
+  return size;
+}
+
+function tokenEnd(s: string, i: number, colon: boolean): number {
+  const end = bareEnd(s, i, colon);
+  const open = end === i || s[end - 1] === "=" ? quoteAt(s, end) : null;
+  return open ? quotedEnd(s, open[0], s.length, open[1], s[open[0] - 1])[1] : end;
+}
+
+function bareValueEnd(s: string, h: PairHead, weak: boolean, authorization: boolean): number {
+  const { value: i, colon } = h;
+  if (colon && proseAt(s, i)) return i;
+  const m = matchAt(SCHEME_RE, s, i);
+  const at = i + (m?.[0].length ?? 0);
+  const scheme = m && at < s.length ? m[1].toLowerCase() : "";
+  if (SCHEMES.has(scheme) || PARAM_SCHEMES.has(scheme)) {
+    if (colon && proseAt(s, at)) return i;
+    if (authorization || PARAM_SCHEMES.has(scheme)) return lineEnd(s, h);
+    const end = tokenEnd(s, at, colon);
+    if (end > at) return end;
+  }
+  if (authorization && colon) return lineEnd(s, h);
+  return weak && !weakAt(s, i) ? i : bareEnd(s, i, colon);
+}
+
+function scrubNamed(s: string): string {
+  let out = "";
+  let last = 0;
+  let pos = 0;
+  for (let m = matchAt(PAIR_HEAD_RE, s, 0); m; m = matchAt(PAIR_HEAD_RE, s, pos)) {
+    const [whole, name, quote, before, sep, after] = m;
+    const start = m.index;
+    const value = start + whole.length;
+    const spaced = before !== "" || after !== "";
+    const colon = sep === ":";
+    pos = value - after.length;
+    const segments = keySegments(name);
+    if (segments.length === 1 && (segments[0] === "key" || segments[0] === "id")) {
+      const word = /([A-Za-z]{1,16}) $/.exec(s.slice(Math.max(last, start - 17), start));
+      if (word) segments.unshift(word[1].toLowerCase());
+    }
+    if (!segmentsDenylisted(segments)) continue;
+    const tail = segments[segments.length - 1];
+    const open = quoteAt(s, value);
+    if (open) {
+      if (colon && !quote && ERROR_TAILS.has(tail)) continue;
+      const from = open[0];
+      const [end, next] = quotedEnd(s, from, s.length, open[1], s[from - 1]);
+      if (end > from) {
+        out += s.slice(last, from) + SCRUBBED;
+        last = end;
+      }
+      pos = next;
+      continue;
+    }
+    let weak = false;
+    if (colon) {
+      if (!quote) {
+        if (s[value] === ":" || (!spaced && s.startsWith("//", value))) continue;
+        if (MESSAGE_TAILS.has(tail)) continue;
+        const held = credentialIn(segments);
+        weak = held.weak;
+        const port = !held.last && !spaced && /[.-]/.test(name);
+        if (port && PORT_RE.test(s.slice(value, value + 6))) continue;
+      }
+    } else if (sep === "=>") {
+      if (!quote && name[0] !== "[" && s[start - 1] !== ":") continue;
+    } else if (spaced) continue;
+    const head = { start, value, quoted: quote !== undefined, colon: colon || sep === "=>" };
+    const end = bareValueEnd(s, head, weak, tail === "authorization");
+    if (end > value) {
+      out += s.slice(last, value) + SCRUBBED;
+      last = pos = end;
+    }
+  }
+  return last === 0 ? s : out + s.slice(last);
 }
 
 function luhnValid(digits: string): boolean {
@@ -168,10 +421,7 @@ export function scrubString(value: string): string {
   });
   out = out.replace(HEX_RE, SCRUBBED);
   out = out.replace(BASE64_RE, SCRUBBED);
-  out = out.replace(KEY_VALUE_RE, (pair, key: string) =>
-    isKeyDenylisted(key) ? `${key}=${SCRUBBED}` : pair,
-  );
-  return out;
+  return scrubNamed(out);
 }
 
 function scrubRequest(request: WireRequest, allowFields: ReadonlySet<string>): WireRequest {
