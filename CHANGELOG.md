@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 (2026-12-23)
+
+
+### Bug Fixes
+
+* **errors:** scrub credential values in JSON, dict, colon and Authorization text (REA-2171)
+
 ## 0.6.0 (2026-11-13)
 
 
