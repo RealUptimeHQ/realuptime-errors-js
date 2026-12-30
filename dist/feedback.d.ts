@@ -10,7 +10,7 @@ import { type WireFeedback } from "./types.ts";
  *   - Not on by default. Nothing here runs unless the integrator passes
  *     `init({ feedback: {...} })` AND the project's feedback switch is on in
  *     realuptime Errors settings. Either one missing means no dialog, no
- *     ids on the wire, no endpoint accepting anything.
+ *     id returned from capture, no endpoint accepting anything.
  *   - Not a bypass of the scrub. `comments`, `name` and `email` pass the
  *     same five pattern rules every other captured string passes, HERE,
  *     before serialization, and the server applies them again. A card

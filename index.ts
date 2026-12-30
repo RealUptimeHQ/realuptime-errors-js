@@ -93,8 +93,8 @@ export interface ErrorsInit {
   /** Install process/window handlers for uncaught errors. Default true. */
   captureUnhandled?: boolean;
   /** REA-257: user feedback (the "what happened?" dialog). OFF unless this
-   * object is present; its presence is the opt-in. When set, every event
-   * carries a client-minted `eventId` so a report can attach to it, and
+   * object is present; its presence is the opt-in. When set, capture
+   * returns the event's `eventId` so a report can attach to it, and
    * `showReportDialog()` works. `autoShow: true` additionally opens the
    * dialog after an unhandled browser exception. The project's feedback
    * switch in realuptime Errors settings must ALSO be on, or the endpoint
@@ -392,8 +392,8 @@ function buildEvent(message: string, exceptionType: string | null, stack: string
     ...(Object.keys(tags).length > 0 ? { tags } : {}),
     ...(Object.keys(custom).length > 0 ? { context: custom } : {}),
     ...(state?.device ? { device: state.device } : {}),
-    // REA-257: minted only when feedback is enabled, so an integration that
-    // never opted in keeps emitting the id-less payload it always did.
+    // REA-257: minted here only when feedback is enabled, because capture
+    // returns it then. Every other event gets its id in capture().
     ...(state?.feedback ? { eventId: mintEventId() } : {}),
     ...(context.level ? { level: context.level } : {}),
   };
@@ -444,7 +444,7 @@ function capture(event: WireEvent): string | null {
   const scrubbed = scrubEvent(event, state.options.allowFields ?? []);
   const outgoing = runBeforeSend(applyCustomScrubRules(scrubbed, state.customScrub), state.options.beforeSend);
   if (!outgoing) return null;
-  state.transport.enqueue(outgoing);
+  state.transport.enqueue(outgoing.eventId ? outgoing : { ...outgoing, eventId: mintEventId() });
   if (outgoing.eventId) state.lastEventId = outgoing.eventId;
   return outgoing.eventId ?? null;
 }

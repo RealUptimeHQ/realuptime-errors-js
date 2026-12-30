@@ -23,9 +23,8 @@ import type { WireBatch, WireFeedback } from "./types.ts";
 /**
  * The user feedback dialog (REA-257), driven in jsdom. What this proves:
  *
- *   1. OPT-IN: no `feedback` in init means no event ids on the wire, no
- *      lastEventId, and showReportDialog is a logged no-op. The id-less v1
- *      payload is still what an untouched integration sends.
+ *   1. OPT-IN: no `feedback` in init means capture returns no id, there is no
+ *      lastEventId, and showReportDialog is a logged no-op.
  *   2. With feedback enabled, events carry a UUID `eventId`, capture returns
  *      it, and the dialog posts `{eventId, comments, name?, email?, sdk}` to
  *      the DSN's `/feedback/<key>` sibling.
@@ -73,14 +72,14 @@ afterEach(() => {
 });
 
 describe("feedback is opt-in", () => {
-  it("an integration without feedback emits no eventId and cannot open the dialog", async () => {
+  it("an integration without feedback returns no id and cannot open the dialog", async () => {
     const { posts, log } = setup();
     const id = captureMessage("boom");
     await flush();
     expect(id).toBeNull();
     expect(lastEventId()).toBeNull();
     const batch = posts[0].body as WireBatch;
-    expect("eventId" in batch.events[0]).toBe(false);
+    expect(isEventId(batch.events[0].eventId)).toBe(true);
     expect(showReportDialog()).toBeNull();
     expect(log).toHaveBeenCalledWith(expect.stringContaining("feedback is not enabled"));
     expect(document.querySelector("[role=dialog]")).toBeNull();

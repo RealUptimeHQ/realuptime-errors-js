@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { BUFFER_MAX, EventBuffer } from "./buffer.ts";
-import { BACKOFF_START_MS, Transport } from "./client.ts";
+import { BACKOFF_START_MS, MAX_BATCH_BYTES, Transport } from "./client.ts";
 import { addBreadcrumb, captureException, close, flush, init, parseStack } from "./index.ts";
 import type { WireBatch, WireEvent } from "./types.ts";
 
@@ -120,6 +120,97 @@ describe("Transport", () => {
     const secondCall = fetchImpl.mock.calls[1] as unknown as [unknown, RequestInit];
     const body = JSON.parse(secondCall[1].body as string) as WireBatch;
     expect(body.events[0].message).toBe("a");
+  });
+
+  /** An intake that refuses any batch holding an event named "big". */
+  function sizedIntake(state = { status: 0 }) {
+    const accepted: string[] = [];
+    const batches: WireBatch[] = [];
+    let calls = 0;
+    const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+      calls += 1;
+      if (state.status) return new Response("{}", { status: state.status });
+      const batch = JSON.parse(init?.body as string) as WireBatch;
+      if (batch.events.some((e) => e.message === "big")) {
+        return new Response(JSON.stringify({ error: "Body too large.", reason: "oversize_body" }), { status: 413 });
+      }
+      batches.push(batch);
+      accepted.push(...batch.events.map((e) => e.message));
+      return okResponse();
+    }) as unknown as typeof fetch;
+    return { accepted, batches, fetchImpl, state, calls: () => calls };
+  }
+
+  it("drops only the event that is too large, once, and delivers the rest of its batch exactly once", async () => {
+    const intake = sizedIntake({ status: 503 });
+    const logs: string[] = [];
+    let nowMs = 0;
+    const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: intake.fetchImpl, now: () => nowMs, log: (m) => logs.push(m) });
+    const names = Array.from({ length: 60 }, (_, i) => (i === 17 ? "big" : `e${i}`));
+    for (const name of names) transport.enqueue(event(name));
+    await transport.flush();
+    intake.state.status = 0;
+    nowMs = BACKOFF_START_MS + 1;
+    await transport.flush();
+    expect(intake.accepted).toEqual(names.filter((n) => n !== "big"));
+    expect(intake.batches.reduce((sum, b) => sum + b.droppedClient, 0)).toBe(1);
+    expect(logs.filter((l) => l.includes("too large"))).toHaveLength(1);
+    const before = intake.calls();
+    nowMs *= 100;
+    await transport.flush();
+    expect(intake.calls()).toBe(before);
+  });
+
+  it("goes on after events that are each too large, with a bounded number of requests", async () => {
+    const intake = sizedIntake();
+    const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: intake.fetchImpl, log: () => {} });
+    for (let i = 0; i < 100; i++) transport.enqueue(event("big"));
+    transport.enqueue(event("small"));
+    await transport.flush();
+    expect(intake.accepted).toEqual(["small"]);
+    expect(intake.calls()).toBeLessThan(120);
+  });
+
+  it("never sends a body over the intake's limit, counted in bytes", async () => {
+    const intake = sizedIntake();
+    const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: intake.fetchImpl, log: () => {} });
+    transport.enqueue(event("é".repeat(MAX_BATCH_BYTES / 2)));
+    transport.enqueue(event("small"));
+    await transport.flush();
+    expect(intake.accepted).toEqual(["small"]);
+    expect(intake.calls()).toBe(1);
+  });
+
+  it("removes only what was sent when the buffer overflows during a delivery", async () => {
+    const intake = sizedIntake();
+    const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: intake.fetchImpl, log: () => {} });
+    transport.enqueue(event("big"));
+    for (let i = 0; i < BUFFER_MAX; i++) transport.enqueue(event(`e${i}`));
+    await transport.flush();
+    expect(intake.accepted).toEqual(Array.from({ length: BUFFER_MAX }, (_, i) => `e${i}`));
+    expect(intake.batches.reduce((sum, b) => sum + b.droppedClient, 0)).toBe(1);
+  });
+
+  it("sends an event again under the same id", async () => {
+    const ids: (string | undefined)[] = [];
+    let nowMs = 0;
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (!init?.body) return new Response("{}", { status: 404 });
+      ids.push(...(JSON.parse(init.body as string) as WireBatch).events.map((e) => e.eventId));
+      if (ids.length === 1) throw new Error("the answer was lost");
+      return okResponse();
+    });
+    init({ dsn: "https://x/api/errors/v1/ingest/rue_a", captureUnhandled: false, log: () => {}, now: () => nowMs, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(captureException(new Error("a"))).toBeNull();
+    await flush();
+    nowMs = BACKOFF_START_MS + 1;
+    captureException(new Error("b"));
+    await flush();
+    close();
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
   });
 });
 

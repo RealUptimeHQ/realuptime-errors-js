@@ -273,8 +273,8 @@ function buildEvent(message, exceptionType, stack, context) {
         ...(Object.keys(tags).length > 0 ? { tags } : {}),
         ...(Object.keys(custom).length > 0 ? { context: custom } : {}),
         ...(state?.device ? { device: state.device } : {}),
-        // REA-257: minted only when feedback is enabled, so an integration that
-        // never opted in keeps emitting the id-less payload it always did.
+        // REA-257: minted here only when feedback is enabled, because capture
+        // returns it then. Every other event gets its id in capture().
         ...(state?.feedback ? { eventId: mintEventId() } : {}),
         ...(context.level ? { level: context.level } : {}),
     };
@@ -321,7 +321,7 @@ function capture(event) {
     const outgoing = runBeforeSend(applyCustomScrubRules(scrubbed, state.customScrub), state.options.beforeSend);
     if (!outgoing)
         return null;
-    state.transport.enqueue(outgoing);
+    state.transport.enqueue(outgoing.eventId ? outgoing : { ...outgoing, eventId: mintEventId() });
     if (outgoing.eventId)
         state.lastEventId = outgoing.eventId;
     return outgoing.eventId ?? null;

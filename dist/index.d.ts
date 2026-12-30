@@ -53,8 +53,8 @@ export interface ErrorsInit {
     /** Install process/window handlers for uncaught errors. Default true. */
     captureUnhandled?: boolean;
     /** REA-257: user feedback (the "what happened?" dialog). OFF unless this
-     * object is present; its presence is the opt-in. When set, every event
-     * carries a client-minted `eventId` so a report can attach to it, and
+     * object is present; its presence is the opt-in. When set, capture
+     * returns the event's `eventId` so a report can attach to it, and
      * `showReportDialog()` works. `autoShow: true` additionally opens the
      * dialog after an unhandled browser exception. The project's feedback
      * switch in realuptime Errors settings must ALSO be on, or the endpoint

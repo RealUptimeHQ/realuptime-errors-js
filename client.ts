@@ -20,11 +20,22 @@ import { MAX_EVENTS_PER_BATCH, type WireBatch, type WireEvent, type WireIngestRe
  *     one log line naming the fix. A revoked key never becomes an event
  *     black hole or a retry storm.
  *   - `rate_limited` (429) is transient: back off and keep the events.
+ *   - A batch that is too large (413, or over MAX_BATCH_BYTES before it is
+ *     sent) is halved until it fits. An event that is too large on its own
+ *     is dropped and counted, so the events behind it still arrive.
  */
 
 export const SEND_TIMEOUT_MS = 10_000;
 export const BACKOFF_START_MS = 5_000;
 export const BACKOFF_MAX_MS = 300_000;
+/** The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
+ * Checked before sending because the intake refuses a declared length without
+ * reading the body, which a client can see as a broken connection, not a 413. */
+export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+
+function fitsBatchLimit(body: string): boolean {
+  return body.length * 3 <= MAX_BATCH_BYTES || new TextEncoder().encode(body).length <= MAX_BATCH_BYTES;
+}
 
 export interface TransportOptions {
   endpoint: string;
@@ -46,6 +57,7 @@ export class Transport {
   private readonly now: () => number;
   private readonly log: (message: string) => void;
   private backoffMs = 0;
+  private batchSize = MAX_EVENTS_PER_BATCH;
   private nextAttemptAt = 0;
   private pausedUntil = 0;
   private disabled = false;
@@ -93,16 +105,24 @@ export class Transport {
       const now = this.now();
       if (this.disabled || now < this.nextAttemptAt || now < this.pausedUntil) return;
 
-      const events = this.buffer.peekBatch(MAX_EVENTS_PER_BATCH);
+      const events = this.buffer.peekBatch(this.batchSize);
       const droppedClient = this.buffer.takeDropped();
       const batch: WireBatch = { sdk: this.options.sdk, droppedClient, events };
 
       let response: Response;
       try {
+        const payload = JSON.stringify(batch);
+        if (!fitsBatchLimit(payload)) {
+          this.shrinkOrDrop(events.length, droppedClient);
+          // Without a request this loop would end before flush() has stored
+          // inFlight, and an event captured in the same tick would wait.
+          await null;
+          continue;
+        }
         response = await this.fetchImpl(this.options.endpoint, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(batch),
+          body: payload,
           signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
         });
       } catch {
@@ -113,6 +133,7 @@ export class Transport {
 
       if (response.ok) {
         this.buffer.commit(events.length);
+        this.batchSize = Math.min(this.batchSize * 2, MAX_EVENTS_PER_BATCH);
         this.backoffMs = 0;
         this.nextAttemptAt = 0;
         let body: WireIngestResult | null = null;
@@ -167,10 +188,26 @@ export class Transport {
         continue;
       }
 
+      if (response.status === 413) {
+        this.shrinkOrDrop(events.length, droppedClient);
+        continue;
+      }
+
       this.buffer.restoreDropped(droppedClient);
       this.backOff("transient", `ingest endpoint answered ${response.status}; buffering and retrying`);
       return;
     }
+  }
+
+  private shrinkOrDrop(count: number, droppedClient: number): void {
+    this.buffer.restoreDropped(droppedClient);
+    if (count > 1) {
+      this.batchSize = Math.floor(count / 2);
+      return;
+    }
+    this.buffer.commit(count);
+    this.buffer.restoreDropped(1);
+    this.logOnce("oversize", "an event is too large for the ingest endpoint and was dropped; the events after it are still sent.");
   }
 
   private pauseUntil(resetsAt: string | undefined): void {

@@ -18,10 +18,17 @@ import { type WireEvent } from "./types.ts";
  *     one log line naming the fix. A revoked key never becomes an event
  *     black hole or a retry storm.
  *   - `rate_limited` (429) is transient: back off and keep the events.
+ *   - A batch that is too large (413, or over MAX_BATCH_BYTES before it is
+ *     sent) is halved until it fits. An event that is too large on its own
+ *     is dropped and counted, so the events behind it still arrive.
  */
 export declare const SEND_TIMEOUT_MS = 10000;
 export declare const BACKOFF_START_MS = 5000;
 export declare const BACKOFF_MAX_MS = 300000;
+/** The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
+ * Checked before sending because the intake refuses a declared length without
+ * reading the body, which a client can see as a broken connection, not a 413. */
+export declare const MAX_BATCH_BYTES: number;
 export interface TransportOptions {
     endpoint: string;
     sdk: string;
@@ -35,6 +42,7 @@ export declare class Transport {
     private readonly now;
     private readonly log;
     private backoffMs;
+    private batchSize;
     private nextAttemptAt;
     private pausedUntil;
     private disabled;
@@ -48,6 +56,7 @@ export declare class Transport {
     flush(): Promise<void>;
     private logOnce;
     private deliver;
+    private shrinkOrDrop;
     private pauseUntil;
     private backOff;
 }

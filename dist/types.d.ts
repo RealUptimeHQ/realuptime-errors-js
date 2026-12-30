@@ -164,11 +164,10 @@ export interface WireEvent {
     context?: Record<string, string> | null;
     /** Runtime/platform metadata the SDK reads from its own process. */
     device?: WireDevice | null;
-    /** REA-257: a client-minted UUID for this event, present ONLY when the
-     * integration opted into user feedback (`init({ feedback: {...} })`). It
-     * is what a later `POST /api/errors/v1/feedback/<key>` names to attach a
-     * user's report to this exact occurrence. An integration that never
-     * enables feedback keeps emitting the id-less payload it always did. */
+    /** A client-minted random UUID for this event. It stays the same when a
+     * batch is sent again, so the intake can tell a repeat from a new event
+     * (REA-2348), and it is what a later `POST /api/errors/v1/feedback/<key>`
+     * names to attach a user's report to this exact occurrence (REA-257). */
     eventId?: string;
     /** REA-569: severity, Sentry's five-value convention. Per-capture only
      * (CaptureContext.level, not a sticky init()/scope option): unlike
