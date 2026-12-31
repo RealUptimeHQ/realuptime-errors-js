@@ -15,11 +15,17 @@ import { MAX_BREADCRUMB_DATA_ENTRIES, MAX_BREADCRUMBS_PER_EVENT, MAX_CONTEXT_ENT
  * none.
  */
 export const SDK_NAME = "realuptime-errors-js";
-export const SDK_VERSION = "0.6.2"; // x-release-please-version
+export const SDK_VERSION = "0.6.3"; // x-release-please-version
 /** How long the one-time rules fetch may take before the SDK stops waiting
  * for it (it was never blocking capture anyway). */
 export const SCRUB_RULES_TIMEOUT_MS = 5_000;
 let state = null;
+const scopeStorage = createScopeStorage();
+const requestScopes = new WeakMap();
+const thrownScopes = new WeakMap();
+let scopeRuns = 0;
+const SCOPED_SERVER_EVENTS = new Set(["request", "checkContinue", "checkExpectation", "upgrade", "connect"]);
+let requestScopesInstalled = false;
 let initFailureLogged = false;
 let beforeSendFailureLogged = false;
 function safeLog(message) {
@@ -28,6 +34,126 @@ function safeLog(message) {
     }
     catch {
         // Even logging must not throw.
+    }
+}
+function createScopeStorage() {
+    try {
+        const hooks = globalThis.process?.getBuiltinModule?.("node:async_hooks");
+        return hooks ? new hooks.AsyncLocalStorage() : null;
+    }
+    catch {
+        return null;
+    }
+}
+function newScope() {
+    return {
+        breadcrumbs: [],
+        breadcrumbsEvicted: 0,
+        user: null,
+        tags: { ...state?.scope.tags },
+        context: { ...state?.scope.context },
+        lastEventId: null,
+    };
+}
+function currentScope(from) {
+    return scopeStorage?.getStore() ?? from.scope;
+}
+/**
+ * Runs `callback` with its own user, tags, context and breadcrumbs, and
+ * returns what it returns. Requests and upgraded connections of a Node
+ * `http` or `https` server get this by themselves; use it for each queue
+ * job, and for each request of any other server:
+ *
+ *   await withScope(async () => {
+ *     setUser({ id: job.userId });
+ *     await run(job);
+ *   });
+ *
+ * It starts with the tags and context set at startup. Inside a request or
+ * another `withScope` it starts with a copy of everything set there.
+ */
+export function withScope(callback) {
+    if (!scopeStorage)
+        return callback();
+    const outer = scopeStorage.getStore();
+    const scope = outer
+        ? { ...outer, breadcrumbs: [...outer.breadcrumbs], tags: { ...outer.tags }, context: { ...outer.context } }
+        : newScope();
+    return runInScope(scope, callback);
+}
+function runInScope(scope, callback) {
+    if (!scopeStorage)
+        return callback();
+    const run = ++scopeRuns;
+    try {
+        return scopeStorage.run(scope, callback);
+    }
+    catch (error) {
+        if (typeof error === "object" && error !== null && !((thrownScopes.get(error)?.run ?? 0) > run))
+            thrownScopes.set(error, { scope, run });
+        throw error;
+    }
+}
+function scopeListeners(emitter, scope) {
+    const bind = (type, listener, once) => {
+        const own = scopeStorage?.getStore();
+        if (!own || own === scope || typeof listener !== "function")
+            return listener;
+        const bound = (...args) => {
+            if (once)
+                emitter.removeListener(type, bound);
+            return runInScope(own, () => listener.apply(emitter, args));
+        };
+        return Object.assign(bound, { listener });
+    };
+    const emit = emitter.emit;
+    emitter.emit = (...args) => runInScope(scope, () => emit.apply(emitter, args));
+    for (const [on, once] of [["on", "once"], ["addListener", null], ["prependListener", "prependOnceListener"]]) {
+        const add = emitter[on];
+        emitter[on] = (type, listener) => add.call(emitter, type, bind(type, listener, false));
+        if (!once)
+            continue;
+        const addOnce = emitter[once];
+        emitter[once] = (type, listener) => {
+            const bound = bind(type, listener, true);
+            return bound === listener ? addOnce.call(emitter, type, listener) : add.call(emitter, type, bound);
+        };
+    }
+}
+function requestScope(request, peer) {
+    try {
+        const known = requestScopes.get(request);
+        if (known)
+            return known;
+        const scope = newScope();
+        requestScopes.set(request, scope);
+        scopeListeners(request, scope);
+        scopeListeners(peer, scope);
+        return scope;
+    }
+    catch (failure) {
+        safeLog(`request scope failed: ${String(failure)}`);
+        return null;
+    }
+}
+function installRequestScopes() {
+    const load = globalThis.process?.getBuiltinModule;
+    if (!scopeStorage || !load || requestScopesInstalled)
+        return;
+    requestScopesInstalled = true;
+    for (const name of ["node:http", "node:https"]) {
+        try {
+            const server = load(name).Server.prototype;
+            const emit = server.emit;
+            server.emit = function (...args) {
+                const next = () => emit.apply(this, args);
+                const scope = state && SCOPED_SERVER_EVENTS.has(args[0]) ? requestScope(args[1], args[2]) : null;
+                return scope ? runInScope(scope, next) : next();
+            };
+        }
+        catch (failure) {
+            safeLog(`request scope failed: ${String(failure)}`);
+        }
     }
 }
 /** The ingest route's path shape: `/api/errors/v1/ingest/<key>`, an
@@ -138,8 +264,9 @@ function detectDevice() {
     }
 }
 /**
- * v2 (REA-182): sets the sticky identity applied to every subsequent event.
- * `null` clears it (sign-out).
+ * v2 (REA-182): sets the sticky identity applied to every later event of the
+ * current HTTP request or `withScope`, or of the whole page or process
+ * outside them. `null` clears it (sign-out).
  *
  * Only `id`, `email` and `username` are carried; anything else on the object
  * is ignored rather than forwarded, so a caller who hands us their whole
@@ -151,8 +278,9 @@ export function setUser(user) {
     try {
         if (!state)
             return;
+        const scope = currentScope(state);
         if (user === null || typeof user !== "object") {
-            state.user = null;
+            scope.user = null;
             return;
         }
         const next = {};
@@ -162,7 +290,7 @@ export function setUser(user) {
             next.email = clip(user.email, MAX_STRING_LENGTH);
         if (typeof user.username === "string")
             next.username = clip(user.username, MAX_STRING_LENGTH);
-        state.user = Object.keys(next).length > 0 ? next : null;
+        scope.user = Object.keys(next).length > 0 ? next : null;
     }
     catch (failure) {
         safeLog(`setUser failed: ${String(failure)}`);
@@ -176,16 +304,17 @@ export function setTag(key, value) {
     try {
         if (!state || typeof key !== "string" || !key)
             return;
+        const { tags } = currentScope(state);
         const name = clip(key, MAX_CONTEXT_KEY_LENGTH);
         if (value === null || value === undefined) {
-            delete state.tags[name];
+            delete tags[name];
             return;
         }
         if (typeof value !== "string")
             return;
-        if (!(name in state.tags) && Object.keys(state.tags).length >= MAX_TAGS_PER_EVENT)
+        if (!(name in tags) && Object.keys(tags).length >= MAX_TAGS_PER_EVENT)
             return;
-        state.tags[name] = clip(value, MAX_STRING_LENGTH);
+        tags[name] = clip(value, MAX_STRING_LENGTH);
     }
     catch (failure) {
         safeLog(`setTag failed: ${String(failure)}`);
@@ -216,16 +345,17 @@ export function setContext(keyOrMap, value) {
     try {
         if (!state)
             return;
+        const scope = currentScope(state);
         if (keyOrMap === null) {
-            state.context = {};
+            scope.context = {};
             return;
         }
         if (typeof keyOrMap === "object") {
             const bounded = boundedMap(keyOrMap, MAX_CONTEXT_ENTRIES);
             for (const [name, entry] of Object.entries(bounded)) {
-                if (!(name in state.context) && Object.keys(state.context).length >= MAX_CONTEXT_ENTRIES)
+                if (!(name in scope.context) && Object.keys(scope.context).length >= MAX_CONTEXT_ENTRIES)
                     break;
-                state.context[name] = entry;
+                scope.context[name] = entry;
             }
             return;
         }
@@ -233,14 +363,14 @@ export function setContext(keyOrMap, value) {
             return;
         const name = clip(keyOrMap, MAX_CONTEXT_KEY_LENGTH);
         if (value === null || value === undefined) {
-            delete state.context[name];
+            delete scope.context[name];
             return;
         }
         if (typeof value !== "string")
             return;
-        if (!(name in state.context) && Object.keys(state.context).length >= MAX_CONTEXT_ENTRIES)
+        if (!(name in scope.context) && Object.keys(scope.context).length >= MAX_CONTEXT_ENTRIES)
             return;
-        state.context[name] = clip(value, MAX_STRING_LENGTH);
+        scope.context[name] = clip(value, MAX_STRING_LENGTH);
     }
     catch (failure) {
         safeLog(`setContext failed: ${String(failure)}`);
@@ -248,16 +378,17 @@ export function setContext(keyOrMap, value) {
 }
 function buildEvent(message, exceptionType, stack, context) {
     const options = state?.options;
+    const scope = state ? currentScope(state) : null;
     // v2 scope: the sticky values, with this capture's overrides merged over
     // the top. Emitted only when non-empty, so an integration that never
     // touches the v2 API keeps producing byte-identical v1 payloads.
-    const tags = { ...(state?.tags ?? {}), ...boundedMap(context.tags ?? {}, MAX_TAGS_PER_EVENT) };
-    const custom = { ...(state?.context ?? {}), ...boundedMap(context.context ?? {}, MAX_CONTEXT_ENTRIES) };
+    const tags = { ...(scope?.tags ?? {}), ...boundedMap(context.tags ?? {}, MAX_TAGS_PER_EVENT) };
+    const custom = { ...(scope?.context ?? {}), ...boundedMap(context.context ?? {}, MAX_CONTEXT_ENTRIES) };
     const user = context.user === null
         ? null
         : context.user
-            ? { ...(state?.user ?? {}), ...context.user }
-            : (state?.user ?? null);
+            ? { ...(scope?.user ?? {}), ...context.user }
+            : (scope?.user ?? null);
     return {
         occurredAt: new Date(state?.options.now?.() ?? Date.now()).toISOString(),
         message: clip(message, MAX_MESSAGE_LENGTH),
@@ -267,8 +398,8 @@ function buildEvent(message, exceptionType, stack, context) {
         frames: parseStack(stack),
         request: context.request ?? null,
         fingerprint: context.fingerprint ?? null,
-        breadcrumbs: state && state.breadcrumbs.length > 0 ? [...state.breadcrumbs] : null,
-        breadcrumbsDropped: state?.breadcrumbsEvicted ?? 0,
+        breadcrumbs: scope && scope.breadcrumbs.length > 0 ? [...scope.breadcrumbs] : null,
+        breadcrumbsDropped: scope?.breadcrumbsEvicted ?? 0,
         ...(user ? { user } : {}),
         ...(Object.keys(tags).length > 0 ? { tags } : {}),
         ...(Object.keys(custom).length > 0 ? { context: custom } : {}),
@@ -298,15 +429,16 @@ export function addBreadcrumb(input) {
                     data[clip(name, MAX_STRING_LENGTH)] = clip(value, MAX_STRING_LENGTH);
             }
         }
-        state.breadcrumbs.push({
+        const scope = currentScope(state);
+        scope.breadcrumbs.push({
             timestamp: new Date(state.options.now?.() ?? Date.now()).toISOString(),
             category: input.category ? clip(input.category, 100) : null,
             message: clip(input.message, MAX_STRING_LENGTH),
             data,
         });
-        if (state.breadcrumbs.length > MAX_BREADCRUMBS_PER_EVENT) {
-            state.breadcrumbs.shift();
-            state.breadcrumbsEvicted += 1;
+        if (scope.breadcrumbs.length > MAX_BREADCRUMBS_PER_EVENT) {
+            scope.breadcrumbs.shift();
+            scope.breadcrumbsEvicted += 1;
         }
     }
     catch (failure) {
@@ -323,7 +455,7 @@ function capture(event) {
         return null;
     state.transport.enqueue(outgoing.eventId ? outgoing : { ...outgoing, eventId: mintEventId() });
     if (outgoing.eventId)
-        state.lastEventId = outgoing.eventId;
+        currentScope(state).lastEventId = outgoing.eventId;
     return outgoing.eventId ?? null;
 }
 /** Applies the integrator's `beforeSend`, failing closed: a throw or a
@@ -380,6 +512,9 @@ export function captureException(error, context = {}) {
     try {
         if (!state)
             return null;
+        const thrownIn = scopeStorage?.getStore() ? undefined : thrownScopes.get(error)?.scope;
+        if (thrownIn)
+            return runInScope(thrownIn, () => captureException(error, context));
         if (error instanceof Error) {
             return capture(buildEvent(error.message || error.name, error.name || "Error", error.stack, context));
         }
@@ -401,10 +536,11 @@ export function captureMessage(message, context = {}) {
         return null;
     }
 }
-/** REA-257: the client id of the most recently captured event, or null
- * when none was captured yet or feedback is not enabled. */
+/** REA-257: the client id of the event captured last in the current HTTP
+ * request or `withScope`, or outside them. Null when there is none or
+ * feedback is not enabled. */
 export function lastEventId() {
-    return state?.lastEventId ?? null;
+    return state ? currentScope(state).lastEventId : null;
 }
 /**
  * REA-257: opens the user feedback dialog for one event (default: the last
@@ -426,7 +562,7 @@ export function showReportDialog(options = {}) {
         const doc = globalThis.document;
         if (!doc?.body)
             return null;
-        const eventId = options.eventId ?? state.lastEventId;
+        const eventId = options.eventId ?? currentScope(state).lastEventId;
         if (!isEventId(eventId)) {
             safeLog("showReportDialog: no event to attach to (capture one first, or pass eventId).");
             return null;
@@ -527,15 +663,10 @@ export function init(options) {
                 log: options.log,
             }),
             uninstall: null,
-            breadcrumbs: [],
-            breadcrumbsEvicted: 0,
-            user: null,
-            tags: {},
-            context: {},
+            scope: newScope(),
             device: options.sendDeviceInfo === false ? null : detectDevice(),
             customScrub: options.scrubRules ? compileCustomScrubRules(options.scrubRules) : NO_CUSTOM_SCRUB_RULES,
             feedback: null,
-            lastEventId: null,
         };
         if (options.feedback && typeof options.feedback === "object") {
             const endpoint = feedbackEndpointFor(options.dsn);
@@ -554,6 +685,7 @@ export function init(options) {
                 safeLog("feedback enabled but the dsn is not an ingest URL; feedback is disabled.");
             }
         }
+        installRequestScopes();
         if (options.captureUnhandled !== false) {
             state.uninstall = installUnhandledHandlers();
         }

@@ -1,6 +1,6 @@
 {
   "name": "@realuptime/errors",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Zero-dependency error tracking SDK for JavaScript and Node (RealUptime Errors).",
   "type": "module",
   "main": "./dist/index.js",

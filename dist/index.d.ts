@@ -15,7 +15,7 @@ import { type ErrorLevel, type WireEvent, type WireFrame, type WireRequest, type
  * none.
  */
 export declare const SDK_NAME = "realuptime-errors-js";
-export declare const SDK_VERSION = "0.6.2";
+export declare const SDK_VERSION = "0.6.3";
 /** How long the one-time rules fetch may take before the SDK stops waiting
  * for it (it was never blocking capture anyway). */
 export declare const SCRUB_RULES_TIMEOUT_MS = 5000;
@@ -74,6 +74,21 @@ export interface ErrorsInit {
     log?: (message: string) => void;
 }
 /**
+ * Runs `callback` with its own user, tags, context and breadcrumbs, and
+ * returns what it returns. Requests and upgraded connections of a Node
+ * `http` or `https` server get this by themselves; use it for each queue
+ * job, and for each request of any other server:
+ *
+ *   await withScope(async () => {
+ *     setUser({ id: job.userId });
+ *     await run(job);
+ *   });
+ *
+ * It starts with the tags and context set at startup. Inside a request or
+ * another `withScope` it starts with a copy of everything set there.
+ */
+export declare function withScope<T>(callback: () => T): T;
+/**
  * Whether error reporting is actually on: `init()` was called with a dsn
  * that passed `isIngestUrl`. A host process should log this once at
  * startup (`realuptimeErrors.isEnabled()`) rather than assume that wiring
@@ -101,8 +116,9 @@ export interface CaptureContext {
     level?: ErrorLevel;
 }
 /**
- * v2 (REA-182): sets the sticky identity applied to every subsequent event.
- * `null` clears it (sign-out).
+ * v2 (REA-182): sets the sticky identity applied to every later event of the
+ * current HTTP request or `withScope`, or of the whole page or process
+ * outside them. `null` clears it (sign-out).
  *
  * Only `id`, `email` and `username` are carried; anything else on the object
  * is ignored rather than forwarded, so a caller who hands us their whole
@@ -150,8 +166,9 @@ export declare function addBreadcrumb(input: BreadcrumbInput): void;
  * Additive: every pre-existing caller ignored the `void` this returned. */
 export declare function captureException(error: unknown, context?: CaptureContext): string | null;
 export declare function captureMessage(message: string, context?: CaptureContext): string | null;
-/** REA-257: the client id of the most recently captured event, or null
- * when none was captured yet or feedback is not enabled. */
+/** REA-257: the client id of the event captured last in the current HTTP
+ * request or `withScope`, or outside them. Null when there is none or
+ * feedback is not enabled. */
 export declare function lastEventId(): string | null;
 /**
  * REA-257: opens the user feedback dialog for one event (default: the last

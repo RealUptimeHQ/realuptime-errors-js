@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.3 (2026-12-31)
+
+
+### Bug Fixes
+
+* **errors-js:** keep the scope of an error's latest throw
+* **errors:** cover upgraded connections, listeners and background coroutines with the request's scope
+* **errors:** keep startup tags in coroutines, nested middleware's user, and later connection errors apart
+* **errors:** keep user, tags, context and breadcrumbs per request and job in JavaScript, Go and PHP
+* **errors:** keep user, tags, context and breadcrumbs per request and job in JavaScript, Go and PHP
+
 ## 0.6.2 (2026-12-30)
 
 

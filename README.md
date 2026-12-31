@@ -36,6 +36,44 @@ realuptimeErrors.init({
 realuptimeErrors.captureException(someError);
 ```
 
+### Users, tags and context
+
+`setUser`, `setTag`, `setContext` and `addBreadcrumb` apply to the
+current request. Every request and every WebSocket connection of a Node
+`http` or `https` server has its own scope, also under Express or Next.js,
+with no code of yours. Wrap each queue job, and each request of any other
+server (`http2`, Bun, Deno), yourself:
+
+```js
+await realuptimeErrors.withScope(async () => {
+  realuptimeErrors.setUser({ id: job.userId });
+  try {
+    await run(job);
+  } catch (error) {
+    realuptimeErrors.captureException(error);
+    throw error;
+  }
+});
+```
+
+Report a failed job inside `withScope`, as above. Outside of all scopes,
+only an error object that a request or a `withScope` callback threw directly,
+not through a promise, is reported with its user.
+
+Tags and context set at startup are on every event. This needs Node 20.16,
+22.3 or newer; on an older Node, and in a browser, there is one scope for the
+whole process or page.
+
+Promises, timers, and listeners on the request, the response and an upgraded
+socket keep the scope they were started in. Listeners on any other emitter run
+in the scope of the code that emits:
+
+- With a WebSocket library, call `setUser` directly in its `connection`
+  handler, without `withScope` around it.
+- A driver that calls back from a connection another request opened can lead to
+  that request's scope. Use the driver's promises, or bind the callback with
+  `AsyncResource.bind`.
+
 WSGI/ASGI equivalents live in the Python SDK,
 [realuptime-errors-py](https://github.com/RealUptimeHQ/realuptime-errors-py).
 
@@ -107,7 +145,7 @@ extra build step or type-stripping flag on the consumer's side.
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.6.2` in `index.ts`, the string every
+This mirror tracks SDK_VERSION `0.6.3` in `index.ts`, the string every
 event actually carries on the wire.
 
 ## Running the tests
