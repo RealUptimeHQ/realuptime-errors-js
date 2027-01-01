@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.0 (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **errors-js:** report crashes and let an unhandled rejection end the Node process
+
+### Features
+
+* **errors:** ship the framework adapters in the npm and PyPI packages
+* **errors:** ship the framework adapters in the npm and PyPI packages
+
+
+### Bug Fixes
+
+* **errors-js:** count a crash once for strings and repeated reports, and never hide one behind beforeSend
+* **errors-js:** count an error once when it is thrown on after a flush
+* **errors-js:** deliver the error that ends a Node process
+* **errors-js:** don't report a visitor's mistake in Express
+* **errors-js:** keep the event id of a rejection for the application's own handler
+* **errors-js:** keep the exit short and count a late report once
+* **errors-js:** leave the program's rejections to Node in edge middleware
+* **errors-js:** never start a second sender, and end it by itself
+* **errors-js:** report crashes and let an unhandled rejection end the Node process
+* **errors-js:** send again within an hour after the quota was reached (ENG-231)
+* **errors-js:** send again within an hour after the quota was reached (ENG-231)
+* **errors-js:** start and report cleanly in Next.js edge middleware
+* **errors-js:** start and report cleanly in Next.js edge middleware
+* **errors:** deliver where a process ends without its exit hooks
+* **errors:** hide a base64 secret whole wherever its first sign stands
+* **errors:** hide a base64 secret with a plus sign whole
+* **errors:** hide a dotted token whole, and never send an empty text from PHP
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** never hold a customer's app while a report is sent
+* **errors:** never hold a customer's app while a report is sent
+
 ## 0.6.3 (2026-12-31)
 
 

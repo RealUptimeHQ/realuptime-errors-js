@@ -10,10 +10,10 @@ import { type WireEvent } from "./types.ts";
  *     throws.
  *   - Transient failures (network, 5xx, unparseable body) back off
  *     exponentially and the events stay buffered.
- *   - `over_quota` responses stop delivery until the reset instant the
- *     server names. Retrying into a hard cap burns the customer's cycles
- *     and our ingest budget for nothing; the drop already happened and is
- *     already counted server-side.
+ *   - `over_quota` responses stop delivery for an hour, or until the reset
+ *     instant the server names if that is sooner. Retrying at once into a
+ *     hard cap burns the customer's cycles and our ingest budget for
+ *     nothing; waiting for the reset would miss a plan upgrade.
  *   - `key_revoked` (403) disables the SDK for the process lifetime after
  *     one log line naming the fix. A revoked key never becomes an event
  *     black hole or a retry storm.
@@ -23,8 +23,10 @@ import { type WireEvent } from "./types.ts";
  *     is dropped and counted, so the events behind it still arrive.
  */
 export declare const SEND_TIMEOUT_MS = 10000;
+export declare const EXIT_SEND_TIMEOUT_MS = 2000;
 export declare const BACKOFF_START_MS = 5000;
 export declare const BACKOFF_MAX_MS = 300000;
+export declare const QUOTA_PAUSE_MS: number;
 /** The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
  * Checked before sending because the intake refuses a declared length without
  * reading the body, which a client can see as a broken connection, not a 413. */
@@ -54,6 +56,7 @@ export declare class Transport {
     /** Sends what is due. Serialized: one delivery in flight at a time, so a
      * burst of captures becomes one batch, not a request per event. */
     flush(): Promise<void>;
+    flushAtExit(): void;
     private logOnce;
     private deliver;
     private shrinkOrDrop;

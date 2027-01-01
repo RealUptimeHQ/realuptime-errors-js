@@ -36,6 +36,80 @@ realuptimeErrors.init({
 realuptimeErrors.captureException(someError);
 ```
 
+### Crashes
+
+In Node, an uncaught exception and an unhandled rejection are reported when
+they end the process. Node's exit code, its output and your own
+`uncaughtException` and `unhandledRejection` handlers stay as they are.
+
+- Events that still wait are sent while the process exits, also after
+  `process.exit()`. The exit waits until they are out, 2 seconds at most, also
+  when our server is slow or cannot be reached.
+- An error object you pass to `captureException` and then throw on is reported
+  once, also after `await flush()`.
+- An unhandled rejection ends the process, as Node does without the SDK. Up to
+  version 0.6.3 the SDK kept such a process running. To keep it running, add
+  your own `unhandledRejection` handler; the rejection is still reported.
+- A short-lived second Node process sends these last events. It uses the proxy
+  and certificate settings from the environment, but not a dispatcher set in
+  your code. With Node's `--permission` it needs `--allow-child-process`.
+- In Bun, Deno and an app that carries its own runtime (Electron, a packaged
+  single file), events that still wait at the exit are not sent.
+- Before Node 20.16 and 22.3, a crash in the first moment after `init` can be
+  lost.
+- A process that is killed (`SIGKILL`, out of memory) reports nothing.
+
+### Next.js
+
+```js
+// next.config.mjs
+export default { serverExternalPackages: ["@realuptime/errors"] };
+
+// instrumentation.ts, at your project root
+export async function register() {
+  if (process.env.NEXT_RUNTIME !== "nodejs") return;
+  const { registerErrorTracking } = await import("@realuptime/errors/nextjs");
+  registerErrorTracking({ dsn: process.env.REALUPTIME_ERRORS_DSN! });
+}
+export { onRequestError } from "@realuptime/errors/nextjs";
+```
+
+Next.js 15 or newer calls `onRequestError` for errors in pages, Server
+Actions and Route Handlers. Keep `serverExternalPackages`: without it Next.js
+bundles several copies of the SDK, and `setUser` or `captureException` in a
+route reaches a copy that was never set up. To cover one Route Handler
+yourself, wrap it with `withRouteErrors` from the same import.
+
+### Express
+
+```js
+import * as realuptimeErrors from "@realuptime/errors";
+import { errorHandler } from "@realuptime/errors/express";
+
+realuptimeErrors.init({ dsn: process.env.REALUPTIME_ERRORS_DSN });
+
+app.use(errorHandler()); // after every route, before your own error handler
+```
+
+### Serverless functions
+
+```js
+import * as realuptimeErrors from "@realuptime/errors";
+import { wrap } from "@realuptime/errors/wrap";
+
+realuptimeErrors.init({ dsn: process.env.REALUPTIME_ERRORS_DSN });
+
+export const handler = wrap(async (event) => {
+  // your handler
+});
+```
+
+`wrap` takes an async handler, sends the error before the platform can freeze
+the process, and throws it again. When our endpoint can't be reached this
+takes at most 3 seconds.
+
+All imports also work with `require` on Node 20.19, 22.12 or newer.
+
 ### Users, tags and context
 
 `setUser`, `setTag`, `setContext` and `addBreadcrumb` apply to the
@@ -145,7 +219,7 @@ extra build step or type-stripping flag on the consumer's side.
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.6.3` in `index.ts`, the string every
+This mirror tracks SDK_VERSION `0.7.0` in `index.ts`, the string every
 event actually carries on the wire.
 
 ## Running the tests

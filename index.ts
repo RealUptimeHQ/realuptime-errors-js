@@ -1,6 +1,6 @@
 import type { AsyncLocalStorage } from "node:async_hooks";
 import type { EventEmitter } from "node:events";
-import { Transport } from "./client.ts";
+import { SEND_TIMEOUT_MS, Transport } from "./client.ts";
 import {
   closeReportDialog,
   createFeedbackTransport,
@@ -56,7 +56,7 @@ import {
  */
 
 export const SDK_NAME = "realuptime-errors-js";
-export const SDK_VERSION = "0.6.3"; // x-release-please-version
+export const SDK_VERSION = "0.7.0"; // x-release-please-version
 /** How long the one-time rules fetch may take before the SDK stops waiting
  * for it (it was never blocking capture anyway). */
 export const SCRUB_RULES_TIMEOUT_MS = 5_000;
@@ -146,9 +146,14 @@ interface SdkState {
 }
 
 let state: SdkState | null = null;
-const scopeStorage = createScopeStorage();
+const scopeStorage = createStorage<Scope | undefined>();
+let crashStorage = createStorage<{ value: unknown; eventId: string | null }>();
 const requestScopes = new WeakMap<object, Scope>();
 const thrownScopes = new WeakMap<object, { scope: Scope; run: number }>();
+const reportedThisTurn = new Map<unknown, { byCrash: boolean; eventId: string | null }>();
+const reportedByCaller = new WeakMap<object, { eventId: string | null; until: number }>();
+const THROW_ON_WINDOW_MS = 2 * SEND_TIMEOUT_MS;
+let queuedEvents = 0;
 let scopeRuns = 0;
 const SCOPED_SERVER_EVENTS = new Set<string | symbol>(["request", "checkContinue", "checkExpectation", "upgrade", "connect"]);
 let requestScopesInstalled = false;
@@ -163,10 +168,10 @@ function safeLog(message: string): void {
   }
 }
 
-function createScopeStorage(): AsyncLocalStorage<Scope | undefined> | null {
+function createStorage<T>(): AsyncLocalStorage<T> | null {
   try {
     const hooks = (globalThis as { process?: NodeJS.Process }).process?.getBuiltinModule?.("node:async_hooks");
-    return hooks ? new hooks.AsyncLocalStorage<Scope | undefined>() : null;
+    return hooks ? new hooks.AsyncLocalStorage<T>() : null;
   } catch {
     return null;
   }
@@ -579,6 +584,7 @@ function capture(event: WireEvent): string | null {
   const scrubbed = scrubEvent(event, state.options.allowFields ?? []);
   const outgoing = runBeforeSend(applyCustomScrubRules(scrubbed, state.customScrub), state.options.beforeSend);
   if (!outgoing) return null;
+  queuedEvents += 1;
   state.transport.enqueue(outgoing.eventId ? outgoing : { ...outgoing, eventId: mintEventId() });
   if (outgoing.eventId) currentScope(state).lastEventId = outgoing.eventId;
   return outgoing.eventId ?? null;
@@ -623,6 +629,55 @@ async function fetchScrubRules(forState: SdkState): Promise<void> {
   }
 }
 
+function report(error: unknown, context: CaptureContext): string | null {
+  if (!state) return null;
+  const thrownIn = scopeStorage?.getStore() ? undefined : thrownScopes.get(error as object)?.scope;
+  if (thrownIn) return runInScope(thrownIn, () => report(error, context));
+  if (error instanceof Error) {
+    return capture(buildEvent(error.message || error.name, error.name || "Error", error.stack, context));
+  }
+  return capture(buildEvent(String(error), null, undefined, context));
+}
+
+function markReported(value: unknown, byCrash: boolean, eventId: string | null): void {
+  const later = (globalThis as { setImmediate?: typeof setImmediate }).setImmediate;
+  if (!later) return;
+  try {
+    if (reportedThisTurn.size === 0) later(() => reportedThisTurn.clear()).unref?.();
+  } catch {
+    return;
+  }
+  reportedThisTurn.set(value, { byCrash, eventId });
+}
+
+function reportOnce(value: unknown, context: CaptureContext, byCrash: boolean): string | null {
+  try {
+    const key = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
+    const crash = byCrash ? undefined : crashStorage?.getStore();
+    if (crash && Object.is(crash.value, value)) return crash.eventId;
+    const known = reportedThisTurn.get(value);
+    const thrownOn = key && byCrash ? reportedByCaller.get(key) : undefined;
+    if (key && byCrash) reportedByCaller.delete(key);
+    if (known && known.byCrash !== byCrash) {
+      known.byCrash = true;
+      return known.eventId;
+    }
+    if (thrownOn && Date.now() < thrownOn.until) {
+      markReported(value, true, thrownOn.eventId);
+      return thrownOn.eventId;
+    }
+    const before = queuedEvents;
+    const eventId = report(value, context);
+    if (queuedEvents === before) return eventId;
+    markReported(value, byCrash, eventId);
+    if (key && !byCrash) reportedByCaller.set(key, { eventId, until: Date.now() + THROW_ON_WINDOW_MS });
+    return eventId;
+  } catch (failure) {
+    safeLog(`captureException failed: ${String(failure)}`);
+    return null;
+  }
+}
+
 /** Reports a thrown value. Non-Error values are stringified honestly rather
  * than wrapped in a fake stack.
  *
@@ -630,18 +685,7 @@ async function fetchScrubRules(forState: SdkState): Promise<void> {
  * caller can hand it to `showReportDialog({ eventId })`; null otherwise.
  * Additive: every pre-existing caller ignored the `void` this returned. */
 export function captureException(error: unknown, context: CaptureContext = {}): string | null {
-  try {
-    if (!state) return null;
-    const thrownIn = scopeStorage?.getStore() ? undefined : thrownScopes.get(error as object)?.scope;
-    if (thrownIn) return runInScope(thrownIn, () => captureException(error, context));
-    if (error instanceof Error) {
-      return capture(buildEvent(error.message || error.name, error.name || "Error", error.stack, context));
-    }
-    return capture(buildEvent(String(error), null, undefined, context));
-  } catch (failure) {
-    safeLog(`captureException failed: ${String(failure)}`);
-    return null;
-  }
+  return reportOnce(error, context, false);
 }
 
 export function captureMessage(message: string, context: CaptureContext = {}): string | null {
@@ -703,7 +747,106 @@ export function showReportDialog(options: ReportDialogOptions = {}): ReportDialo
   }
 }
 
+function installNodeCrashHandlers(proc: NodeJS.Process): () => void {
+  if (!crashStorage) {
+    const name = "node:async_hooks";
+    import(/* webpackIgnore: true */ /* @vite-ignore */ name).then(
+      (hooks) => {
+        crashStorage ??= new hooks.AsyncLocalStorage();
+      },
+      () => {},
+    );
+  }
+  let installed = true;
+  let unheard: (() => string | null) | null = null;
+  let raisedFirst: { value: unknown } | null = null;
+  let thrownOn: { value: unknown } | null = null;
+  const isSameRejection = (raised: unknown, reason: unknown) =>
+    raised === reason || (raised as { code?: unknown } | null)?.code === "ERR_UNHANDLED_REJECTION";
+
+  const onException = (error: unknown, origin?: string) => {
+    const reportUnheard = unheard;
+    const alreadyReported = thrownOn !== null && thrownOn.value === error;
+    unheard = null;
+    thrownOn = null;
+    if (alreadyReported) return;
+    if (origin === "unhandledRejection") {
+      if (reportUnheard) {
+        const before = queuedEvents;
+        const eventId = reportUnheard();
+        if (queuedEvents !== before) markReported(error, true, eventId);
+        return;
+      }
+      raisedFirst = { value: error };
+    }
+    reportOnce(error, {}, true);
+  };
+
+  const onRejection = (reason: unknown) => {
+    const raised = raisedFirst;
+    raisedFirst = null;
+    if (raised && isSameRejection(raised.value, reason)) {
+      const known = reportedThisTurn.get(raised.value);
+      if (known) markReported(reason, true, known.eventId);
+      return;
+    }
+    if (proc.listenerCount("unhandledRejection") > 0) {
+      reportOnce(reason, {}, true);
+      return;
+    }
+    const scope = scopeStorage?.getStore();
+    let reported = false;
+    const reportLater = () => {
+      if (reported) return null;
+      reported = true;
+      return scope ? runInScope(scope, () => reportOnce(reason, {}, true)) : reportOnce(reason, {}, true);
+    };
+    unheard = reportLater;
+    proc.nextTick(() => {
+      if (unheard === reportLater) unheard = null;
+      reportLater();
+    });
+  };
+
+  const ownEmit = Object.getOwnPropertyDescriptor(proc, "emit");
+  const emit = proc.emit as (...args: unknown[]) => boolean;
+  const watchingEmit = function (this: unknown, ...args: unknown[]): boolean {
+    const [type, value] = args;
+    if (!installed || (type !== "unhandledRejection" && type !== "uncaughtException")) return emit.apply(this, args);
+    if (type === "unhandledRejection") onRejection(value);
+    let returned = false;
+    try {
+      const known = reportedThisTurn.get(value);
+      const crash = known?.byCrash ? { value, eventId: known.eventId } : null;
+      const handled = crash && crashStorage ? crashStorage.run(crash, () => emit.apply(this, args)) : emit.apply(this, args);
+      returned = true;
+      return handled;
+    } finally {
+      if (!returned && type === "unhandledRejection") thrownOn = { value };
+      if (!returned && type === "uncaughtException") flushAtExit();
+    }
+  };
+  proc.on("uncaughtExceptionMonitor", onException);
+  proc.emit = watchingEmit as NodeJS.Process["emit"];
+  return () => {
+    installed = false;
+    proc.removeListener("uncaughtExceptionMonitor", onException);
+    if (proc.emit !== (watchingEmit as unknown)) return;
+    if (ownEmit) Object.defineProperty(proc, "emit", ownEmit);
+    else delete (proc as { emit?: unknown }).emit;
+  };
+}
+
+function flushAtExit(): void {
+  try {
+    state?.transport.flushAtExit();
+  } catch (failure) {
+    safeLog(`sending at exit failed: ${String(failure)}`);
+  }
+}
+
 function installUnhandledHandlers(): (() => void) | null {
+  if ("EdgeRuntime" in globalThis) return null;
   // Node first: process-level handlers see everything, including code that
   // runs before any window exists. A runtime that has BOTH a process object
   // and a DOM (an Electron renderer, a jsdom harness) is a page, and the
@@ -711,6 +854,7 @@ function installUnhandledHandlers(): (() => void) | null {
   const proc = (globalThis as { process?: NodeJS.Process }).process;
   const hasDom = typeof (globalThis as { document?: Document }).document?.createElement === "function";
   if (!hasDom && proc && typeof proc.on === "function") {
+    if (proc.versions?.node && !proc.versions.bun && !proc.versions.deno) return installNodeCrashHandlers(proc);
     const onException = (error: unknown) => captureException(error);
     const onRejection = (reason: unknown) => captureException(reason);
     proc.on("uncaughtExceptionMonitor", onException);
@@ -810,6 +954,8 @@ export function init(options: ErrorsInit): void {
     if (options.captureUnhandled !== false) {
       state.uninstall = installUnhandledHandlers();
     }
+    const proc = (globalThis as { process?: NodeJS.Process }).process;
+    if (proc?.versions?.node && typeof proc.on === "function") proc.on("exit", flushAtExit);
     if (options.fetchScrubRules !== false) void fetchScrubRules(state);
   } catch (failure) {
     safeLog(`init failed: ${String(failure)}`);
@@ -831,6 +977,7 @@ export async function flush(): Promise<void> {
 export function close(): void {
   try {
     state?.uninstall?.();
+    (globalThis as { process?: NodeJS.Process }).process?.removeListener?.("exit", flushAtExit);
   } catch {
     // Never throws.
   }

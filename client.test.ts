@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { BUFFER_MAX, EventBuffer } from "./buffer.ts";
-import { BACKOFF_START_MS, MAX_BATCH_BYTES, Transport } from "./client.ts";
+import { BACKOFF_START_MS, MAX_BATCH_BYTES, QUOTA_PAUSE_MS, Transport } from "./client.ts";
 import { addBreadcrumb, captureException, close, flush, init, parseStack } from "./index.ts";
 import type { WireBatch, WireEvent } from "./types.ts";
 
@@ -64,24 +64,52 @@ describe("Transport", () => {
     expect(totalDropped).toBeGreaterThan(0);
   });
 
-  it("pauses until the reset instant on an over-quota refusal and never retries into the cap", async () => {
-    let calls = 0;
-    const fetchImpl = vi.fn(async () => {
-      calls += 1;
-      return new Response(JSON.stringify({ error: "quota", reason: "over_quota", resetsAt: "2026-09-01T00:00:00.000Z" }), { status: 429 });
+  it.each([
+    ["refused", 429, { error: "quota", reason: "over_quota", resetsAt: "2026-09-01T00:00:00.000Z" }],
+    ["partly stored", 200, { accepted: 1, droppedOverQuota: 1, overQuota: true, quota: { used: 10, limit: 10, resetsAt: "2026-09-01T00:00:00.000Z" } }],
+  ])("sends again an hour after a batch was %s at the quota, so a plan upgrade needs no restart", async (_name, status, answer) => {
+    const batches: string[][] = [];
+    let upgraded = false;
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      batches.push((JSON.parse(init?.body as string) as WireBatch).events.map((e) => e.message));
+      return upgraded ? okResponse() : new Response(JSON.stringify(answer), { status });
     });
-    let nowMs = Date.parse("2026-08-21T00:00:00.000Z");
+    const startMs = Date.parse("2026-08-21T00:00:00.000Z");
+    let nowMs = startMs;
+    const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: fetchImpl as unknown as typeof fetch, now: () => nowMs, log: () => {} });
+    const captureAt = async (ms: number, message: string) => {
+      nowMs = startMs + ms;
+      transport.enqueue(event(message));
+      await transport.flush();
+    };
+    await captureAt(0, "a");
+    await captureAt(QUOTA_PAUSE_MS - 1, "b");
+    expect(batches).toEqual([["a"]]);
+    await captureAt(QUOTA_PAUSE_MS, "c");
+    expect(batches).toEqual([["a"], ["b", "c"]]);
+    upgraded = true;
+    await captureAt(2 * QUOTA_PAUSE_MS - 1, "d");
+    expect(batches).toHaveLength(2);
+    await captureAt(2 * QUOTA_PAUSE_MS, "e");
+    await captureAt(2 * QUOTA_PAUSE_MS + 1, "f");
+    expect(batches.slice(2)).toEqual([["d", "e"], ["f"]]);
+  });
+
+  it("sends again at the quota's reset when that is less than an hour away", async () => {
+    const resetsAt = Date.parse("2026-09-01T00:00:00.000Z");
+    let nowMs = resetsAt - 60_000;
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ error: "quota", reason: "over_quota", resetsAt: new Date(resetsAt).toISOString() }), { status: 429 }));
     const transport = new Transport({ endpoint: "https://x/i/rue_a", sdk: "t/1", fetchImpl: fetchImpl as unknown as typeof fetch, now: () => nowMs, log: () => {} });
     transport.enqueue(event("a"));
     await transport.flush();
-    expect(calls).toBe(1);
+    nowMs = resetsAt - 1;
     transport.enqueue(event("b"));
     await transport.flush();
-    expect(calls).toBe(1); // paused: no second request inside the window
-    nowMs = Date.parse("2026-09-01T00:00:01.000Z");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    nowMs = resetsAt;
     transport.enqueue(event("c"));
     await transport.flush();
-    expect(calls).toBe(2); // window reset: delivery resumes
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("disables itself for the process lifetime on a revoked key, logging once", async () => {

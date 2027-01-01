@@ -13,6 +13,9 @@ import type { WireEvent } from "./types.ts";
  *      userinfo is replaced whole; the host stays readable. Runs first so a
  *      password that happens to look hex- or base64-shaped is not partially
  *      eaten by a later rule before the URL rule can see the whole userinfo.
+ *   0b. Secrets of well-known services by their shape, and the secret part of
+ *      webhook addresses (SECRET_FORMATS below): whole, before a general
+ *      rule can cut one.
  *   1. JWT three-dot shape (`eyJ...` header, two more base64url segments).
  *   2. Prefixed keys: sk_/pk_/rk_/ghp_/gho_/ghs_/xox?_/rua_/rue_/ru_live_/
  *      whsec_ (REA-474) followed by 8+ token characters.
@@ -23,6 +26,7 @@ import type { WireEvent } from "./types.ts";
  *      id, not a card, and stays.
  *   4. Long hex runs (32+).
  *   5. Long base64-ish runs (40+, no slash -- file paths stay readable).
+ *   6. Values named as a credential (scrubNamed below).
  *
  * BEFORE any of the above, a KEY-NAME denylist pass (REA-474) runs over
  * every flat string map (tags, custom context, device, breadcrumb data,
@@ -65,12 +69,21 @@ export declare const SCRUBBED = "[scrubbed]";
 /** Identity fields removed whole unless allow-listed by these exact names.
  * `user.id` is deliberately absent: see the module doc. */
 export declare const REMOVED_USER_FIELDS: readonly ["user.email", "user.username"];
+/** The secrets known by their shape: `secretFormats` in scrub-vectors.json,
+ * which names each one and is compared with these lists by every SDK's tests.
+ * Change it there and in all five SDKs together. */
+export declare const SECRET_FORMATS: {
+    before: string;
+    after: string;
+    tokens: string[];
+    addresses: string[];
+};
 /** True when some contiguous run of a key's segments, joined with no
  * separator, equals a denylisted word exactly -- catches "api_key",
  * "apiKey" and "db_password" alike, without matching "tokenizer" or
  * "authentic". */
 export declare function isKeyDenylisted(key: string): boolean;
-/** Applies the five pattern rules to one string. Pure; exported so the
+/** Applies the pattern rules to one string. Pure; exported so the
  * vector tests can drive it directly. */
 export declare function scrubString(value: string): string;
 /** Scrubs one event. Returns a new object; the input is never mutated (the

@@ -1,6 +1,6 @@
 {
   "name": "@realuptime/errors",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "description": "Zero-dependency error tracking SDK for JavaScript and Node (RealUptime Errors).",
   "type": "module",
   "main": "./dist/index.js",
@@ -8,21 +8,76 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./sourcemaps": {
       "types": "./dist/sourcemaps.d.ts",
-      "import": "./dist/sourcemaps.js"
+      "default": "./dist/sourcemaps.js"
     },
     "./vite": {
       "types": "./dist/vite.d.ts",
-      "import": "./dist/vite.js"
+      "default": "./dist/vite.js"
     },
     "./webpack": {
       "types": "./dist/webpack.d.ts",
-      "import": "./dist/webpack.js"
+      "default": "./dist/webpack.js"
+    },
+    "./nextjs": {
+      "types": "./dist/adapters/nextjs.d.ts",
+      "default": "./dist/adapters/nextjs.js"
+    },
+    "./adapters/nextjs.ts": {
+      "types": "./dist/adapters/nextjs.d.ts",
+      "default": "./dist/adapters/nextjs.js"
+    },
+    "./express": {
+      "types": "./dist/adapters/express.d.ts",
+      "default": "./dist/adapters/express.js"
+    },
+    "./adapters/express.ts": {
+      "types": "./dist/adapters/express.d.ts",
+      "default": "./dist/adapters/express.js"
+    },
+    "./wrap": {
+      "types": "./dist/adapters/wrap.d.ts",
+      "default": "./dist/adapters/wrap.js"
+    },
+    "./adapters/wrap.ts": {
+      "types": "./dist/adapters/wrap.d.ts",
+      "default": "./dist/adapters/wrap.js"
     },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "sourcemaps": [
+        "./dist/sourcemaps.d.ts"
+      ],
+      "vite": [
+        "./dist/vite.d.ts"
+      ],
+      "webpack": [
+        "./dist/webpack.d.ts"
+      ],
+      "nextjs": [
+        "./dist/adapters/nextjs.d.ts"
+      ],
+      "adapters/nextjs.ts": [
+        "./dist/adapters/nextjs.d.ts"
+      ],
+      "express": [
+        "./dist/adapters/express.d.ts"
+      ],
+      "adapters/express.ts": [
+        "./dist/adapters/express.d.ts"
+      ],
+      "wrap": [
+        "./dist/adapters/wrap.d.ts"
+      ],
+      "adapters/wrap.ts": [
+        "./dist/adapters/wrap.d.ts"
+      ]
+    }
   },
   "files": [
     "dist",
@@ -36,6 +91,10 @@
     "sourcemaps.ts",
     "vite.ts",
     "webpack.ts",
+    "adapters/request.ts",
+    "adapters/nextjs.ts",
+    "adapters/express.ts",
+    "adapters/wrap.ts",
     "README.md",
     "LICENSE"
   ],

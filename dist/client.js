@@ -1,3 +1,11 @@
+var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {
+    if (typeof path === "string" && /^\.\.?\//.test(path)) {
+        return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {
+            return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : (d + ext + "." + cm.toLowerCase() + "js");
+        });
+    }
+    return path;
+};
 import { EventBuffer } from "./buffer.js";
 import { MAX_EVENTS_PER_BATCH } from "./types.js";
 /**
@@ -11,10 +19,10 @@ import { MAX_EVENTS_PER_BATCH } from "./types.js";
  *     throws.
  *   - Transient failures (network, 5xx, unparseable body) back off
  *     exponentially and the events stay buffered.
- *   - `over_quota` responses stop delivery until the reset instant the
- *     server names. Retrying into a hard cap burns the customer's cycles
- *     and our ingest budget for nothing; the drop already happened and is
- *     already counted server-side.
+ *   - `over_quota` responses stop delivery for an hour, or until the reset
+ *     instant the server names if that is sooner. Retrying at once into a
+ *     hard cap burns the customer's cycles and our ingest budget for
+ *     nothing; waiting for the reset would miss a plan upgrade.
  *   - `key_revoked` (403) disables the SDK for the process lifetime after
  *     one log line naming the fix. A revoked key never becomes an event
  *     black hole or a retry storm.
@@ -24,14 +32,51 @@ import { MAX_EVENTS_PER_BATCH } from "./types.js";
  *     is dropped and counted, so the events behind it still arrive.
  */
 export const SEND_TIMEOUT_MS = 10_000;
+export const EXIT_SEND_TIMEOUT_MS = 2_000;
 export const BACKOFF_START_MS = 5_000;
 export const BACKOFF_MAX_MS = 300_000;
+export const QUOTA_PAUSE_MS = 60 * 60_000;
 /** The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
  * Checked before sending because the intake refuses a declared length without
  * reading the body, which a client can see as a broken connection, not a 413. */
 export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
 function fitsBatchLimit(body) {
     return body.length * 3 <= MAX_BATCH_BYTES || new TextEncoder().encode(body).length <= MAX_BATCH_BYTES;
+}
+const EXIT_SENDER = `
+const { endpoint, sdk, droppedClient, events, batchSize, maxBytes, timeoutMs } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+setTimeout(() => process.kill(process.pid, "SIGKILL"), timeoutMs);
+const send = async (batch, dropped) => {
+  const body = JSON.stringify({ sdk, droppedClient: dropped, events: batch });
+  if (Buffer.byteLength(body) <= maxBytes) {
+    const response = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (response.status !== 413) return;
+  }
+  if (batch.length < 2) return;
+  const half = Math.floor(batch.length / 2);
+  await Promise.allSettled([send(batch.slice(0, half), dropped), send(batch.slice(half), 0)]);
+};
+const sends = [];
+for (let i = 0; i < events.length; i += batchSize) sends.push(send(events.slice(i, i + batchSize), i === 0 ? droppedClient : 0));
+Promise.allSettled(sends).then(() => process.exit(0));
+`;
+const MAX_ENV_LENGTH = 100_000;
+const SENDER_MARK = "REALUPTIME_ERRORS_SENDER";
+const NODE_BINARY = /^(.*[\\/])node(?:js)?[\d.-]*(?:\.exe)?$/i;
+const NETWORK_FLAG = /^--(?:(?:no-)?use-(?:env-proxy|system-ca|openssl-ca|bundled-ca)|tls-(?:min|max)-v1\.\d|(?:dns-result-order|tls-cipher-list|openssl-config)=[^"']+)$/;
+let childProcess = null;
+function loadChildProcess() {
+    const proc = globalThis.process;
+    if (childProcess || !proc?.versions?.node || proc.versions.bun)
+        return;
+    const name = "node:child_process";
+    if (proc.getBuiltinModule) {
+        childProcess = proc.getBuiltinModule(name) ?? null;
+        return;
+    }
+    import(__rewriteRelativeImportExtension(/* webpackIgnore: true */ /* @vite-ignore */ name)).then((loaded) => {
+        childProcess = loaded;
+    }, () => { });
 }
 export class Transport {
     buffer = new EventBuffer();
@@ -57,6 +102,7 @@ export class Transport {
         this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
         this.now = options.now ?? Date.now;
         this.log = options.log ?? ((message) => console.error(message));
+        loadChildProcess();
     }
     enqueue(event) {
         if (this.disabled)
@@ -73,6 +119,43 @@ export class Transport {
             this.inFlight = null;
         });
         return this.inFlight;
+    }
+    flushAtExit() {
+        if (this.disabled || !childProcess || this.options.fetchImpl)
+            return;
+        if (this.buffer.length === 0 || this.now() < this.pausedUntil)
+            return;
+        const { env: inherited, execArgv, execPath } = globalThis.process;
+        const directory = NODE_BINARY.exec(execPath)?.[1];
+        if (!directory || inherited[SENDER_MARK])
+            return;
+        const { NODE_OPTIONS: nodeOptions = "", ...others } = inherited;
+        const env = Object.fromEntries(Object.entries(others).filter(([, value]) => value && value.length < MAX_ENV_LENGTH));
+        env[SENDER_MARK] = "1";
+        const flags = [...nodeOptions.split(/\s+/), ...execArgv].filter((flag) => NETWORK_FLAG.test(flag));
+        const events = this.buffer.peekBatch(this.buffer.length);
+        const input = JSON.stringify({
+            endpoint: this.options.endpoint,
+            sdk: this.options.sdk,
+            droppedClient: this.buffer.takeDropped(),
+            events,
+            batchSize: this.batchSize,
+            maxBytes: MAX_BATCH_BYTES,
+            timeoutMs: EXIT_SEND_TIMEOUT_MS,
+        });
+        this.disabled = true;
+        const spawnSync = childProcess.spawnSync;
+        const send = (cwd) => spawnSync(execPath, [...flags, "-e", EXIT_SENDER], {
+            cwd,
+            env,
+            input,
+            killSignal: "SIGKILL",
+            stdio: ["pipe", "ignore", "ignore"],
+            timeout: EXIT_SEND_TIMEOUT_MS,
+            windowsHide: true,
+        });
+        if (send().status)
+            send(directory);
     }
     logOnce(kind, message) {
         if (this.loggedKinds.has(kind))
@@ -124,7 +207,7 @@ export class Transport {
                 }
                 if (body?.overQuota) {
                     this.pauseUntil(body.quota?.resetsAt);
-                    this.logOnce("over-quota", `monthly event quota reached (${body.quota?.limit ?? "?"}); pausing until ${body.quota?.resetsAt ?? "the window resets"}. Dropped events are counted and shown on your realuptime Errors dashboard.`);
+                    this.logOnce("over-quota", `monthly event quota reached (${body.quota?.limit ?? "?"}); pausing for up to an hour at a time until ${body.quota?.resetsAt ?? "the window resets"}. Dropped events are counted and shown on your realuptime Errors dashboard.`);
                     return;
                 }
                 continue;
@@ -146,7 +229,7 @@ export class Transport {
                 // holding the events would only re-refuse them all window long.
                 this.buffer.commit(events.length);
                 this.pauseUntil(refusal.resetsAt);
-                this.logOnce("over-quota", `monthly event quota reached; pausing until ${refusal.resetsAt ?? "the window resets"}. Dropped events are counted and shown on your realuptime Errors dashboard.`);
+                this.logOnce("over-quota", `monthly event quota reached; pausing for up to an hour at a time until ${refusal.resetsAt ?? "the window resets"}. Dropped events are counted and shown on your realuptime Errors dashboard.`);
                 return;
             }
             if (response.status === 400) {
@@ -178,10 +261,8 @@ export class Transport {
     }
     pauseUntil(resetsAt) {
         const parsed = resetsAt ? Date.parse(resetsAt) : Number.NaN;
-        // A missing or unparseable reset instant still pauses meaningfully: an
-        // hour is long enough to stop the burn, short enough to recover early
-        // in a new window.
-        this.pausedUntil = Number.isFinite(parsed) ? parsed : this.now() + 60 * 60_000;
+        const limit = this.now() + QUOTA_PAUSE_MS;
+        this.pausedUntil = Number.isFinite(parsed) ? Math.min(parsed, limit) : limit;
     }
     backOff(kind, message) {
         this.backoffMs = this.backoffMs <= 0 ? BACKOFF_START_MS : Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);

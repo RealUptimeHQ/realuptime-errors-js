@@ -202,9 +202,9 @@ export interface WireBatch {
 }
 
 /** Success body. `accepted` + `droppedOverQuota` always sum to the batch's
- * event count; `overQuota: true` with `resetsAt` tells the SDK to stop
- * sending until the window resets rather than burning the customer's cycles
- * on refusals. */
+ * event count; `overQuota: true` with `resetsAt` tells the SDK to pause
+ * for an hour, or until the window resets if that is sooner, rather than
+ * burning the customer's cycles on refusals. */
 export interface WireIngestResult {
   accepted: number;
   droppedOverQuota: number;

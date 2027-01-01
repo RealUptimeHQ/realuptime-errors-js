@@ -1,4 +1,12 @@
-import { Transport } from "./client.js";
+var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {
+    if (typeof path === "string" && /^\.\.?\//.test(path)) {
+        return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {
+            return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : (d + ext + "." + cm.toLowerCase() + "js");
+        });
+    }
+    return path;
+};
+import { SEND_TIMEOUT_MS, Transport } from "./client.js";
 import { closeReportDialog, createFeedbackTransport, feedbackEndpointFor, isEventId, isReportDialogOpen, mintEventId, openReportDialog, } from "./feedback.js";
 import { scrubEvent } from "./scrub.js";
 import { applyCustomScrubRules, compileCustomScrubRules, NO_CUSTOM_SCRUB_RULES, scrubRulesUrlFor, } from "./custom-scrub.js";
@@ -15,14 +23,19 @@ import { MAX_BREADCRUMB_DATA_ENTRIES, MAX_BREADCRUMBS_PER_EVENT, MAX_CONTEXT_ENT
  * none.
  */
 export const SDK_NAME = "realuptime-errors-js";
-export const SDK_VERSION = "0.6.3"; // x-release-please-version
+export const SDK_VERSION = "0.7.0"; // x-release-please-version
 /** How long the one-time rules fetch may take before the SDK stops waiting
  * for it (it was never blocking capture anyway). */
 export const SCRUB_RULES_TIMEOUT_MS = 5_000;
 let state = null;
-const scopeStorage = createScopeStorage();
+const scopeStorage = createStorage();
+let crashStorage = createStorage();
 const requestScopes = new WeakMap();
 const thrownScopes = new WeakMap();
+const reportedThisTurn = new Map();
+const reportedByCaller = new WeakMap();
+const THROW_ON_WINDOW_MS = 2 * SEND_TIMEOUT_MS;
+let queuedEvents = 0;
 let scopeRuns = 0;
 const SCOPED_SERVER_EVENTS = new Set(["request", "checkContinue", "checkExpectation", "upgrade", "connect"]);
 let requestScopesInstalled = false;
@@ -36,7 +49,7 @@ function safeLog(message) {
         // Even logging must not throw.
     }
 }
-function createScopeStorage() {
+function createStorage() {
     try {
         const hooks = globalThis.process?.getBuiltinModule?.("node:async_hooks");
         return hooks ? new hooks.AsyncLocalStorage() : null;
@@ -453,6 +466,7 @@ function capture(event) {
     const outgoing = runBeforeSend(applyCustomScrubRules(scrubbed, state.customScrub), state.options.beforeSend);
     if (!outgoing)
         return null;
+    queuedEvents += 1;
     state.transport.enqueue(outgoing.eventId ? outgoing : { ...outgoing, eventId: mintEventId() });
     if (outgoing.eventId)
         currentScope(state).lastEventId = outgoing.eventId;
@@ -502,6 +516,62 @@ async function fetchScrubRules(forState) {
         // is not the integrator's problem, and the server still applies them.
     }
 }
+function report(error, context) {
+    if (!state)
+        return null;
+    const thrownIn = scopeStorage?.getStore() ? undefined : thrownScopes.get(error)?.scope;
+    if (thrownIn)
+        return runInScope(thrownIn, () => report(error, context));
+    if (error instanceof Error) {
+        return capture(buildEvent(error.message || error.name, error.name || "Error", error.stack, context));
+    }
+    return capture(buildEvent(String(error), null, undefined, context));
+}
+function markReported(value, byCrash, eventId) {
+    const later = globalThis.setImmediate;
+    if (!later)
+        return;
+    try {
+        if (reportedThisTurn.size === 0)
+            later(() => reportedThisTurn.clear()).unref?.();
+    }
+    catch {
+        return;
+    }
+    reportedThisTurn.set(value, { byCrash, eventId });
+}
+function reportOnce(value, context, byCrash) {
+    try {
+        const key = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
+        const crash = byCrash ? undefined : crashStorage?.getStore();
+        if (crash && Object.is(crash.value, value))
+            return crash.eventId;
+        const known = reportedThisTurn.get(value);
+        const thrownOn = key && byCrash ? reportedByCaller.get(key) : undefined;
+        if (key && byCrash)
+            reportedByCaller.delete(key);
+        if (known && known.byCrash !== byCrash) {
+            known.byCrash = true;
+            return known.eventId;
+        }
+        if (thrownOn && Date.now() < thrownOn.until) {
+            markReported(value, true, thrownOn.eventId);
+            return thrownOn.eventId;
+        }
+        const before = queuedEvents;
+        const eventId = report(value, context);
+        if (queuedEvents === before)
+            return eventId;
+        markReported(value, byCrash, eventId);
+        if (key && !byCrash)
+            reportedByCaller.set(key, { eventId, until: Date.now() + THROW_ON_WINDOW_MS });
+        return eventId;
+    }
+    catch (failure) {
+        safeLog(`captureException failed: ${String(failure)}`);
+        return null;
+    }
+}
 /** Reports a thrown value. Non-Error values are stringified honestly rather
  * than wrapped in a fake stack.
  *
@@ -509,21 +579,7 @@ async function fetchScrubRules(forState) {
  * caller can hand it to `showReportDialog({ eventId })`; null otherwise.
  * Additive: every pre-existing caller ignored the `void` this returned. */
 export function captureException(error, context = {}) {
-    try {
-        if (!state)
-            return null;
-        const thrownIn = scopeStorage?.getStore() ? undefined : thrownScopes.get(error)?.scope;
-        if (thrownIn)
-            return runInScope(thrownIn, () => captureException(error, context));
-        if (error instanceof Error) {
-            return capture(buildEvent(error.message || error.name, error.name || "Error", error.stack, context));
-        }
-        return capture(buildEvent(String(error), null, undefined, context));
-    }
-    catch (failure) {
-        safeLog(`captureException failed: ${String(failure)}`);
-        return null;
-    }
+    return reportOnce(error, context, false);
 }
 export function captureMessage(message, context = {}) {
     try {
@@ -584,7 +640,112 @@ export function showReportDialog(options = {}) {
         return null;
     }
 }
+function installNodeCrashHandlers(proc) {
+    if (!crashStorage) {
+        const name = "node:async_hooks";
+        import(__rewriteRelativeImportExtension(/* webpackIgnore: true */ /* @vite-ignore */ name)).then((hooks) => {
+            crashStorage ??= new hooks.AsyncLocalStorage();
+        }, () => { });
+    }
+    let installed = true;
+    let unheard = null;
+    let raisedFirst = null;
+    let thrownOn = null;
+    const isSameRejection = (raised, reason) => raised === reason || raised?.code === "ERR_UNHANDLED_REJECTION";
+    const onException = (error, origin) => {
+        const reportUnheard = unheard;
+        const alreadyReported = thrownOn !== null && thrownOn.value === error;
+        unheard = null;
+        thrownOn = null;
+        if (alreadyReported)
+            return;
+        if (origin === "unhandledRejection") {
+            if (reportUnheard) {
+                const before = queuedEvents;
+                const eventId = reportUnheard();
+                if (queuedEvents !== before)
+                    markReported(error, true, eventId);
+                return;
+            }
+            raisedFirst = { value: error };
+        }
+        reportOnce(error, {}, true);
+    };
+    const onRejection = (reason) => {
+        const raised = raisedFirst;
+        raisedFirst = null;
+        if (raised && isSameRejection(raised.value, reason)) {
+            const known = reportedThisTurn.get(raised.value);
+            if (known)
+                markReported(reason, true, known.eventId);
+            return;
+        }
+        if (proc.listenerCount("unhandledRejection") > 0) {
+            reportOnce(reason, {}, true);
+            return;
+        }
+        const scope = scopeStorage?.getStore();
+        let reported = false;
+        const reportLater = () => {
+            if (reported)
+                return null;
+            reported = true;
+            return scope ? runInScope(scope, () => reportOnce(reason, {}, true)) : reportOnce(reason, {}, true);
+        };
+        unheard = reportLater;
+        proc.nextTick(() => {
+            if (unheard === reportLater)
+                unheard = null;
+            reportLater();
+        });
+    };
+    const ownEmit = Object.getOwnPropertyDescriptor(proc, "emit");
+    const emit = proc.emit;
+    const watchingEmit = function (...args) {
+        const [type, value] = args;
+        if (!installed || (type !== "unhandledRejection" && type !== "uncaughtException"))
+            return emit.apply(this, args);
+        if (type === "unhandledRejection")
+            onRejection(value);
+        let returned = false;
+        try {
+            const known = reportedThisTurn.get(value);
+            const crash = known?.byCrash ? { value, eventId: known.eventId } : null;
+            const handled = crash && crashStorage ? crashStorage.run(crash, () => emit.apply(this, args)) : emit.apply(this, args);
+            returned = true;
+            return handled;
+        }
+        finally {
+            if (!returned && type === "unhandledRejection")
+                thrownOn = { value };
+            if (!returned && type === "uncaughtException")
+                flushAtExit();
+        }
+    };
+    proc.on("uncaughtExceptionMonitor", onException);
+    proc.emit = watchingEmit;
+    return () => {
+        installed = false;
+        proc.removeListener("uncaughtExceptionMonitor", onException);
+        if (proc.emit !== watchingEmit)
+            return;
+        if (ownEmit)
+            Object.defineProperty(proc, "emit", ownEmit);
+        else
+            delete proc.emit;
+    };
+}
+function flushAtExit() {
+    try {
+        state?.transport.flushAtExit();
+    }
+    catch (failure) {
+        safeLog(`sending at exit failed: ${String(failure)}`);
+    }
+}
 function installUnhandledHandlers() {
+    if ("EdgeRuntime" in globalThis)
+        return null;
     // Node first: process-level handlers see everything, including code that
     // runs before any window exists. A runtime that has BOTH a process object
     // and a DOM (an Electron renderer, a jsdom harness) is a page, and the
@@ -592,6 +753,8 @@ function installUnhandledHandlers() {
     const proc = globalThis.process;
     const hasDom = typeof globalThis.document?.createElement === "function";
     if (!hasDom && proc && typeof proc.on === "function") {
+        if (proc.versions?.node && !proc.versions.bun && !proc.versions.deno)
+            return installNodeCrashHandlers(proc);
         const onException = (error) => captureException(error);
         const onRejection = (reason) => captureException(reason);
         proc.on("uncaughtExceptionMonitor", onException);
@@ -689,6 +852,9 @@ export function init(options) {
         if (options.captureUnhandled !== false) {
             state.uninstall = installUnhandledHandlers();
         }
+        const proc = globalThis.process;
+        if (proc?.versions?.node && typeof proc.on === "function")
+            proc.on("exit", flushAtExit);
         if (options.fetchScrubRules !== false)
             void fetchScrubRules(state);
     }
@@ -711,6 +877,7 @@ export async function flush() {
 export function close() {
     try {
         state?.uninstall?.();
+        globalThis.process?.removeListener?.("exit", flushAtExit);
     }
     catch {
         // Never throws.
